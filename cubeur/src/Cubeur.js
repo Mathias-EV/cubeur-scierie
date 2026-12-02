@@ -28,6 +28,60 @@ const today=()=>new Date().toISOString().split("T")[0];
 const fmtDate=()=>new Date().toLocaleString("fr-FR",{day:"2-digit",month:"2-digit",year:"2-digit",hour:"2-digit",minute:"2-digit"});
 const prodId=(cmdId,idx)=>`${cmdId}-P${idx+1}`;
 
+// ── Produit choisi automatiquement d'après les dimensions ──
+// Si aucun produit n'est choisi, Cubeur le déduit de la section de la pièce.
+// La section est lue « petit côté × grand côté » : 175×63 est traité comme 63×175.
+// Les règles sont lues dans l'ordre : la première qui correspond l'emporte.
+// Bornes en mm (épaisseur, largeur) et en m (longueur) ; une case vide = pas de limite.
+// « carre » : épaisseur et largeur égales à 10 % près (ex. 100×100, 150×150).
+// Ces valeurs se règlent dans l'onglet Config (mémorisées sur l'appareil).
+const REGLES_PRODUIT_DEFAUT = [
+  { produit:"Liteau",           epMin:"18",  epMax:"32",  lgMin:"32",  lgMax:"60",  loMin:"",  loMax:"",    carre:false },
+  { produit:"Tasseau",          epMin:"15",  epMax:"45",  lgMin:"15",  lgMax:"45",  loMin:"",  loMax:"",    carre:false },
+  { produit:"Volige",           epMin:"10",  epMax:"24",  lgMin:"61",  lgMax:"300", loMin:"",  loMax:"",    carre:false },
+  { produit:"Planche",          epMin:"25",  epMax:"45",  lgMin:"61",  lgMax:"350", loMin:"",  loMax:"",    carre:false },
+  { produit:"Chevron",          epMin:"46",  epMax:"80",  lgMin:"46",  lgMax:"110", loMin:"",  loMax:"",    carre:false },
+  { produit:"Bastaing",         epMin:"46",  epMax:"80",  lgMin:"111", lgMax:"229", loMin:"",  loMax:"",    carre:false },
+  { produit:"Plateau",          epMin:"46",  epMax:"110", lgMin:"230", lgMax:"700", loMin:"",  loMax:"",    carre:false },
+  { produit:"Traverse",         epMin:"120", epMax:"160", lgMin:"200", lgMax:"280", loMin:"2", loMax:"2.8", carre:false },
+  { produit:"Poteau",           epMin:"90",  epMax:"300", lgMin:"",    lgMax:"",    loMin:"",  loMax:"",    carre:true  },
+  { produit:"Poutre",           epMin:"81",  epMax:"400", lgMin:"81",  lgMax:"600", loMin:"",  loMax:"",    carre:false },
+  { produit:"Lambris",          epMin:"",    epMax:"",    lgMin:"",    lgMax:"",    loMin:"",  loMax:"",    carre:false },
+  { produit:"Parquet",          epMin:"",    epMax:"",    lgMin:"",    lgMax:"",    loMin:"",  loMax:"",    carre:false },
+  { produit:"Lame de terrasse", epMin:"",    epMax:"",    lgMin:"",    lgMax:"",    loMin:"",  loMax:"",    carre:false },
+];
+const CLE_REGLES_PRODUIT = "cubeur_regles_produit";
+// Une règle sans aucune borne n'est jamais utilisée (sinon elle prendrait tout)
+const regleVide = r => ["epMin","epMax","lgMin","lgMax","loMin","loMax"].every(k=>String(r[k]||"").trim()==="") && !r.carre;
+function chargerReglesProduit(){
+  let lues=null;
+  try{ lues=JSON.parse(localStorage.getItem(CLE_REGLES_PRODUIT)||"null"); }catch(e){ lues=null; }
+  if(!Array.isArray(lues)||!lues.length) return REGLES_PRODUIT_DEFAUT.map(r=>({...r}));
+  // produits ajoutés plus tard à la liste par défaut : ajoutés à la fin, sans règle
+  const manquants=REGLES_PRODUIT_DEFAUT.filter(d=>!lues.some(r=>r&&r.produit===d.produit))
+    .map(d=>({...d,epMin:"",epMax:"",lgMin:"",lgMax:"",loMin:"",loMax:"",carre:false}));
+  return [...lues.filter(r=>r&&r.produit).map(r=>({...REGLES_PRODUIT_DEFAUT[0],...r})),...manquants];
+}
+// Renvoie le produit correspondant aux dimensions, ou "" si aucune règle ne correspond
+function produitSelonDimensions(regles,epaisseur,largeur,longueur){
+  const a=pf(epaisseur), b=pf(largeur);
+  if(!(a>0&&b>0)) return "";
+  const ep=Math.min(a,b), lg=Math.max(a,b), lo=pf(longueur);
+  const borne=v=>{ const t=String(v==null?"":v).trim(); return t===""?null:pf(t); };
+  const dans=(v,min,max)=>{ const mi=borne(min), ma=borne(max);
+    return (mi===null||isNaN(mi)||v>=mi)&&(ma===null||isNaN(ma)||v<=ma); };
+  for(const r of (regles||[])){
+    if(!r||!r.produit||regleVide(r)) continue;
+    if(r.carre && (lg-ep)>0.1*lg) continue;
+    if(!dans(ep,r.epMin,r.epMax)) continue;
+    if(!dans(lg,r.lgMin,r.lgMax)) continue;
+    const condLong=borne(r.loMin)!==null||borne(r.loMax)!==null;
+    if(condLong && !(lo>0 && dans(lo,r.loMin,r.loMax))) continue;   // longueur exigée mais pas encore saisie
+    return r.produit;
+  }
+  return "";
+}
+
 // ── Calcul pour le formulaire commande ──
 // Pour m³ : volume = ep×la×lo×nb
 // Pour m²  : quantite = total m² commandé → volume m³ = m²×ep (si ep dispo)
@@ -2809,6 +2863,20 @@ export default function App(){
     if(prix==="") delete t[opt]; else t[opt]=prix;
     setTarifsOpt(t); localStorage.setItem("cubeur_tarifs_opt",JSON.stringify(t));
   };
+  // ── Règles « produit selon les dimensions » (réglables dans Config) ──
+  const [reglesProd,setReglesProd]=useState(chargerReglesProduit);
+  const enregistrerRegles=(rs)=>{
+    setReglesProd(rs);
+    try{ localStorage.setItem(CLE_REGLES_PRODUIT,JSON.stringify(rs)); }catch(e){}
+  };
+  const majRegle=(idx,champ,val)=>enregistrerRegles(reglesProd.map((r,j)=>j===idx?{...r,[champ]:val}:r));
+  const deplacerRegle=(idx,sens)=>{
+    const j=idx+sens; if(j<0||j>=reglesProd.length) return;
+    const rs=[...reglesProd]; const t=rs[idx]; rs[idx]=rs[j]; rs[j]=t; enregistrerRegles(rs);
+  };
+  const [essaiDim,setEssaiDim]=useState({ep:"",lg:"",lo:""});
+  const [reglesOuvert,setReglesOuvert]=useState(false);
+
   // Coche/décoche une option sur un produit (prix général pré-rempli, modifiable ensuite)
   const toggleOption=(i,opt)=>setForm(p=>{
     const ls=[...p.lignes]; const l={...ls[i]};
@@ -2997,8 +3065,16 @@ export default function App(){
     setForm(p=>{
       const ls=[...p.lignes];
       ls[i]={...ls[i],[f]:val};
+      // Produit choisi à la main : il n'est plus jamais remplacé automatiquement
+      if(f==="produit") ls[i].produitAuto=false;
+      // Aucun produit choisi (ou produit déjà choisi automatiquement) : on le déduit des dimensions
+      if((f==="epaisseur"||f==="largeur"||f==="longueur") && (!ls[i].produit||ls[i].produitAuto)){
+        const deduit=produitSelonDimensions(reglesProd,ls[i].epaisseur,ls[i].largeur,ls[i].longueur);
+        if(deduit) ls[i]={...ls[i],produit:deduit,produitAuto:true};
+        else if(ls[i].produitAuto) ls[i]={...ls[i],produit:"",produitAuto:false};
+      }
       // Auto-remplir le prix : tarif déclaré en priorité, sinon moyenne des devis passés
-      if(f==="essence"||f==="produit"||f==="qualite"||f==="epaisseur"){
+      if(f==="essence"||f==="produit"||f==="qualite"||f==="epaisseur"||ls[i].produit!==p.lignes[i].produit){
         const prev=p.lignes[i], suiv=ls[i];
         const tarifNouveau=meilleurTarif(tarifs,tarifsPE,suiv.produit,suiv.essence);
         const tarifAncien =meilleurTarif(tarifs,tarifsPE,prev.produit,prev.essence);
@@ -3019,7 +3095,9 @@ export default function App(){
       return{...p,lignes:ls};
     });
   };
-  const slv=(i,v)=>{const tp=v==="m³direct"?"m³direct":v; setForm(p=>{const ls=[...p.lignes];ls[i]={...ls[i],unite:v,typePrix:tp,epaisseur:"",largeur:"",longueur:"",quantite:""};return{...p,lignes:ls};});};
+  const slv=(i,v)=>{const tp=v==="m³direct"?"m³direct":v; setForm(p=>{const ls=[...p.lignes];ls[i]={...ls[i],unite:v,typePrix:tp,epaisseur:"",largeur:"",longueur:"",quantite:"",
+    // les dimensions sont effacées : un produit déduit des dimensions l'est aussi
+    ...(ls[i].produitAuto?{produit:"",produitAuto:false}:{})};return{...p,lignes:ls};});};
   const addL=()=>setForm(p=>({...p,lignes:[...p.lignes,{...initLigne}]}));
   const delL=i=>setForm(p=>({...p,lignes:p.lignes.filter((_,j)=>j!==i)}));
   const formValid=form.client&&form.lignes.every(l=>l.produit&&l.essence&&l.quantite);
@@ -3531,7 +3609,16 @@ export default function App(){
                 </div>
               </Field>
               <Row2 style={{marginBottom:10}}>
-                <Field label="Produit"><SelProduit value={lg.produit} onChange={sl(i,"produit")} opts={PRODUITS}/></Field>
+                <Field label="Produit"><SelProduit value={lg.produit} onChange={sl(i,"produit")} opts={PRODUITS}/>
+                  {lg.produitAuto&&lg.produit&&
+                    <div style={{fontSize:11,color:"#6dbf7e",marginTop:5,lineHeight:1.4}}>
+                      ⚙️ Choisi d'après les dimensions
+                    </div>}
+                  {!lg.produit&&
+                    <div style={{fontSize:11,color:"#5A6472",marginTop:5,lineHeight:1.4}}>
+                      ou automatique selon les dimensions
+                    </div>}
+                </Field>
                 <Field label="Essence"><SelEssence value={lg.essence} onChange={sl(i,"essence")} opts={ESSENCES}/></Field>
               </Row2>
               <Field label="Qualité" style={{marginBottom:10}}>
@@ -4583,6 +4670,88 @@ export default function App(){
               {derniereSauv&&<div style={{fontSize:11,color:"#6dbf7e",marginTop:8}}>Dernière sauvegarde : {derniereSauv}</div>}
             </div>
           </Card>
+          {/* ── Produit choisi automatiquement d'après les dimensions ── */}
+          <Card title="Produit selon les dimensions">
+            <p style={{fontSize:12.5,color:"#8A9BB0",lineHeight:1.6,margin:"0 0 10px"}}>
+              Quand aucun produit n'est choisi sur un devis, Cubeur le choisit d'après l'épaisseur et la largeur
+              (et la longueur si la règle en demande une). Le plus petit côté compte comme épaisseur.
+              Les règles sont lues de haut en bas : la première qui correspond l'emporte.
+              Une case vide = pas de limite. Un produit choisi à la main n'est jamais remplacé.
+            </p>
+            {/* Essai rapide */}
+            {(()=>{
+              const res=produitSelonDimensions(reglesProd,essaiDim.ep,essaiDim.lg,essaiDim.lo);
+              const saisi=pf(essaiDim.ep)>0&&pf(essaiDim.lg)>0;
+              const pe={...S.input,padding:"7px 6px",fontSize:13,textAlign:"center",minWidth:0,width:"100%",boxSizing:"border-box"};
+              return <div style={{background:"rgba(255,255,255,.03)",border:"1px solid rgba(255,255,255,.08)",borderRadius:8,padding:10,marginBottom:10}}>
+                <div style={{fontSize:11,color:"#8A9BB0",fontWeight:600,textTransform:"uppercase",letterSpacing:"0.05em",marginBottom:6}}>Essayer</div>
+                <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:6}}>
+                  <input style={pe} inputMode="decimal" placeholder="Ép. mm" value={essaiDim.ep} onChange={e=>setEssaiDim(d=>({...d,ep:e.target.value}))}/>
+                  <input style={pe} inputMode="decimal" placeholder="Larg. mm" value={essaiDim.lg} onChange={e=>setEssaiDim(d=>({...d,lg:e.target.value}))}/>
+                  <input style={pe} inputMode="decimal" placeholder="Long. m" value={essaiDim.lo} onChange={e=>setEssaiDim(d=>({...d,lo:e.target.value}))}/>
+                </div>
+                <div style={{fontSize:13,marginTop:8,fontWeight:600,color:res?"#6dbf7e":"#8A9BB0"}}>
+                  {!saisi?"Saisissez une épaisseur et une largeur":res?`→ ${res}`:"→ aucun produit (à choisir à la main)"}
+                </div>
+              </div>;
+            })()}
+            <button type="button" onClick={()=>setReglesOuvert(v=>!v)}
+              style={{width:"100%",display:"flex",alignItems:"center",gap:8,padding:"9px 10px",marginBottom:reglesOuvert?10:0,
+                background:"rgba(255,255,255,.03)",border:"1px solid rgba(255,255,255,.08)",borderRadius:7,
+                cursor:"pointer",fontFamily:"inherit",fontSize:12.5,fontWeight:600,color:"#8A9BB0",textAlign:"left",boxSizing:"border-box"}}>
+              <span style={{fontSize:11,display:"inline-block",transition:"transform .15s",transform:reglesOuvert?"rotate(90deg)":"none"}}>▶</span>
+              <span style={{flex:1}}>Modifier les dimensions de chaque produit</span>
+            </button>
+            {reglesOuvert&&<div>
+              {reglesProd.map((r,idx)=>{
+                const vide=regleVide(r);
+                const pe={...S.input,padding:"6px 4px",fontSize:12.5,textAlign:"center",minWidth:0,width:"100%",boxSizing:"border-box"};
+                const fl=(btn)=>({padding:"3px 8px",fontSize:12,fontFamily:"inherit",borderRadius:5,cursor:btn?"pointer":"default",
+                  background:"rgba(255,255,255,.04)",border:"1px solid rgba(255,255,255,.08)",color:btn?"#8A9BB0":"#3A4250"});
+                const plage=(lbl,kMin,kMax)=>(
+                  <div style={{minWidth:0}}>
+                    <div style={{fontSize:10,color:"#8A9BB0",marginBottom:3,whiteSpace:"nowrap"}}>{lbl}</div>
+                    <div style={{display:"grid",gridTemplateColumns:"1fr auto 1fr",gap:3,alignItems:"center"}}>
+                      <input style={pe} inputMode="decimal" placeholder="min" value={r[kMin]||""} onChange={e=>majRegle(idx,kMin,e.target.value)}/>
+                      <span style={{fontSize:11,color:"#5A6472"}}>–</span>
+                      <input style={pe} inputMode="decimal" placeholder="max" value={r[kMax]||""} onChange={e=>majRegle(idx,kMax,e.target.value)}/>
+                    </div>
+                  </div>);
+                return <div key={r.produit} style={{border:"1px solid rgba(255,255,255,.08)",borderRadius:8,padding:"8px 9px",marginBottom:7,
+                  background:vide?"transparent":"rgba(255,255,255,.02)"}}>
+                  <div style={{display:"flex",alignItems:"center",gap:6,marginBottom:7}}>
+                    <button type="button" title="Monter" onClick={()=>deplacerRegle(idx,-1)} disabled={idx===0} style={fl(idx>0)}>↑</button>
+                    <button type="button" title="Descendre" onClick={()=>deplacerRegle(idx,1)} disabled={idx===reglesProd.length-1} style={fl(idx<reglesProd.length-1)}>↓</button>
+                    <span style={{flex:1,fontSize:13.5,fontWeight:700,color:"#E8ECEF",minWidth:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>
+                      {idx+1}. {r.produit}
+                    </span>
+                    <button type="button" onClick={()=>majRegle(idx,"carre",!r.carre)}
+                      title="Épaisseur et largeur égales à 10 % près"
+                      style={{padding:"4px 9px",fontSize:11.5,fontWeight:600,fontFamily:"inherit",borderRadius:6,cursor:"pointer",
+                        background:r.carre?"#2D6A4F":"rgba(255,255,255,.04)",color:r.carre?"#FFFFFF":"#8A9BB0",
+                        border:r.carre?"1px solid #2D6A4F":"1px solid rgba(255,255,255,.08)"}}>
+                      {r.carre?"✓ Carré":"Carré"}
+                    </button>
+                  </div>
+                  <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:7}}>
+                    {plage("Épaisseur mm","epMin","epMax")}
+                    {plage("Largeur mm","lgMin","lgMax")}
+                    {plage("Longueur m","loMin","loMax")}
+                  </div>
+                  {vide&&<div style={{fontSize:11,color:"#5A6472",marginTop:6}}>Jamais choisi automatiquement</div>}
+                </div>;
+              })}
+              <button type="button"
+                onClick={()=>{ if(window.confirm("Remettre toutes les dimensions par défaut ?")){ enregistrerRegles(REGLES_PRODUIT_DEFAUT.map(r=>({...r}))); showToast("Dimensions par défaut rétablies"); } }}
+                style={{...S.btnSmall,width:"100%",textAlign:"center",marginTop:4,padding:"9px"}}>
+                ↺ Rétablir les valeurs par défaut
+              </button>
+              <div style={{fontSize:11,color:"#5A6472",marginTop:8,lineHeight:1.5}}>
+                Réglages mémorisés sur cet appareil, comme les tarifs.
+              </div>
+            </div>}
+          </Card>
+
           {/* ── Analyse des prix pratiqués ── */}
           <Card title="Présentation des devis">
             {(()=>{
